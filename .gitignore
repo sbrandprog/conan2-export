@@ -1,0 +1,17 @@
+# Generated experiment state
+experiment/conan_home/
+experiment/work/
+experiment/remotes/
+experiment/create-*.json
+experiment/install-app.json
+experiment/settings.yml
+
+# Generated snapshots / build outputs
+snapshot/
+snapshot-*/
+build/
+artifact/
+
+# Python
+__pycache__/
+*.py[cod]

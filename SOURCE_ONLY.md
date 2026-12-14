@@ -43,7 +43,7 @@ Conan cache и собирал только главный проект. Это �
 ```bash
 ./export_source_snapshot.py \
   --project experiment/work/app \
-  --profile experiment/profiles/default \
+  --profile default \
   --conan /tmp/opencode/conanenv/bin/conan \
   --conan-home experiment/conan_home \
   --output snapshot-src \
@@ -135,10 +135,12 @@ Hook на событии `post_build` копирует source и generators в s
    Replay основан на командах `cmake`, `cmake --build`, `cmake --install`.
    Рецепты на Meson/Autotools/Bazel и т.п. не поддерживаются автоматически.
 
-2. **Build-context пакеты (`tool_requires`) по умолчанию не собираются.**  
-   Они пропускаются, потому что компилятор/CMake/Ninja обычно являются
-   окружением, а не компонентами проекта. Для их сборки из исходников есть
-   флаг `--include-build-context` (потребует CMake-совместимых рецептов).
+2. **Build-context пакеты (`tool_requires`) собираются по умолчанию.**  
+   Это нужно для CMake-пакетов с helper-модулями, которые подключаются через
+   `tool_requires`. Если tool-пакеты — это системные инструменты, которые не
+   должны попадать в снапшот, используйте `--skip-build-context`. Для
+   build-context пакетов действует то же ограничение: их рецепт должен уметь
+   replay через CMake configure/build/install.
 
 3. **Компилятор, CMake и Ninja/Make — prerequisites.**  
    Они не входят в снапшот. Снапшот гарантирует отсутствие бинарных
@@ -158,19 +160,39 @@ Hook на событии `post_build` копирует source и generators в s
    Он фиксирует версии/ревизии, исходники и команды, но результат зависит от
    компилятора, CMake, системных библиотек и окружения.
 
+## Профили из CONAN_HOME
+
+`--profile` и `--build-profile` принимают либо путь к файлу профиля, либо имя
+профиля из `CONAN_HOME/profiles`. Это работает и с профилями, установленными
+корпоративным `conan config install`:
+
+```bash
+./export_source_snapshot.py \
+  --project /path/to/main \
+  --profile corporate-linux-release \
+  --conan-home /path/to/conan_home \
+  --output /path/to/snapshot \
+  --force
+```
+
+Если `--conan-home` не указан, используется `conan config home`.
+
 ## Опции
 
 ```text
 --project PATH                 главный проект/conanfile.py
---profile PATH                 host profile
---build-profile PATH           build profile (по умолчанию = host)
+--profile VALUE                host profile: путь к файлу или имя профиля
+                               из CONAN_HOME/profiles
+--build-profile VALUE          build profile: путь или имя из CONAN_HOME/profiles
+                               (по умолчанию = host)
 --output PATH                  каталог снапшота
 --conan PATH                   путь к conan
 --conan-home PATH              CONAN_HOME на время экспорта
 --build POLICY                 Conan --build (по умолчанию '*')
 --lockfile PATH                готовый lockfile
 --no-remote                    только локальный cache
---include-build-context        собирать tool_requires из исходников
+--skip-build-context           не собирать tool_requires, считать их частью окружения
+--include-build-context        устаревший no-op: build-context теперь включён
 --strip-git                    не копировать .git главного проекта
 --cmake-arg ARG                доп. аргумент CMake для главного проекта
 --force                        удалить существующий output
@@ -185,7 +207,7 @@ Hook на событии `post_build` копирует source и generators в s
 # 2. Source-only экспорт
 ./export_source_snapshot.py \
   --project experiment/work/app \
-  --profile experiment/profiles/default \
+  --profile default \
   --conan /tmp/opencode/conanenv/bin/conan \
   --conan-home experiment/conan_home \
   --output snapshot-src \

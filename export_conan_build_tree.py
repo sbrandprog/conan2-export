@@ -111,6 +111,31 @@ def conan_cmd(args: argparse.Namespace) -> str:
     return os.environ.get("CONAN", "conan")
 
 
+def resolve_profile(value: str, conan_home: Path) -> Path:
+    """Resolve either an explicit profile path or a profile name in CONAN_HOME.
+
+    Conan's ``-pr`` accepts both forms.  This helper keeps the exporter's own
+    file handling (copying profiles, reading conf) working for both as well.
+    """
+    raw = os.path.expanduser(value)
+    path = Path(raw)
+    if path.is_file():
+        return path.resolve()
+    if not path.is_absolute():
+        candidate = conan_home / "profiles" / raw
+        if candidate.is_file():
+            return candidate.resolve()
+    available = []
+    profiles_dir = conan_home / "profiles"
+    if profiles_dir.is_dir():
+        available = sorted(p.name for p in profiles_dir.iterdir() if p.is_file())
+    hint = ", ".join(available) if available else "<none>"
+    raise FileNotFoundError(
+        f"profile {value!r} not found as a file or in {profiles_dir} "
+        f"(available: {hint})"
+    )
+
+
 def git_info(folder: Path) -> dict:
     if not (folder / ".git").exists():
         return {}
@@ -175,9 +200,9 @@ def main() -> int:
     parser.add_argument("--project", required=True,
                         help="Main project directory or path to its conanfile.py.")
     parser.add_argument("--profile", required=True,
-                        help="Conan host profile used for the export.")
+                        help="Host profile: a path or a profile name from CONAN_HOME/profiles.")
     parser.add_argument("--build-profile", default=None,
-                        help="Conan build profile (defaults to --profile).")
+                        help="Build profile: a path or a profile name from CONAN_HOME/profiles.")
     parser.add_argument("--output", required=True,
                         help="Snapshot directory to create.")
     parser.add_argument("--conan", default=None,
@@ -209,7 +234,12 @@ def main() -> int:
         return 2
     conan_env = os.environ.copy()
     if args.conan_home:
-        conan_env["CONAN_HOME"] = str(Path(args.conan_home).expanduser().resolve())
+        conan_home = Path(args.conan_home).expanduser().resolve()
+        conan_env["CONAN_HOME"] = str(conan_home)
+    else:
+        conan_home = Path(subprocess.check_output(
+            [conan, "config", "home"], text=True, env=conan_env
+        ).strip()).resolve()
 
     project = Path(args.project).expanduser().resolve()
     if project.is_file():
@@ -218,16 +248,14 @@ def main() -> int:
         log(f"error: no conanfile.py in {project}")
         return 2
 
-    profile = Path(args.profile).expanduser().resolve()
-    build_profile = (
-        Path(args.build_profile).expanduser().resolve()
-        if args.build_profile else profile
-    )
-    if not profile.is_file():
-        log(f"error: profile not found: {profile}")
-        return 2
-    if not build_profile.is_file():
-        log(f"error: build profile not found: {build_profile}")
+    try:
+        profile = resolve_profile(args.profile, conan_home)
+        build_profile = (
+            resolve_profile(args.build_profile, conan_home)
+            if args.build_profile else profile
+        )
+    except FileNotFoundError as exc:
+        log(f"error: {exc}")
         return 2
 
     output = Path(args.output).expanduser().resolve()

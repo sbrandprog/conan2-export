@@ -33,6 +33,7 @@ from export_conan_build_tree import (
     git_info,
     log,
     read_profile_conf,
+    resolve_profile,
     safe_name,
 )
 
@@ -370,9 +371,9 @@ def main() -> int:
     parser.add_argument("--project", required=True,
                         help="Main project directory or path to its conanfile.py.")
     parser.add_argument("--profile", required=True,
-                        help="Conan host profile used for the export.")
+                        help="Host profile: a path or a profile name from CONAN_HOME/profiles.")
     parser.add_argument("--build-profile", default=None,
-                        help="Conan build profile (defaults to --profile).")
+                        help="Build profile: a path or a profile name from CONAN_HOME/profiles.")
     parser.add_argument("--output", required=True,
                         help="Snapshot directory to create.")
     parser.add_argument("--conan", default=None,
@@ -385,8 +386,11 @@ def main() -> int:
                         help="Use an existing lockfile instead of creating a new one.")
     parser.add_argument("--no-remote", action="store_true",
                         help="Resolve exclusively from the local Conan cache.")
+    parser.add_argument("--skip-build-context", action="store_true",
+                        help="Do not rebuild tool_requires/build-context packages; "
+                             "assume the environment provides those tools.")
     parser.add_argument("--include-build-context", action="store_true",
-                        help="Also build tool_requires/build-context packages from source.")
+                        help=argparse.SUPPRESS)  # backwards-compatible no-op (now default)
     parser.add_argument("--strip-git", action="store_true",
                         help="Do not copy .git directories of the main source.")
     parser.add_argument("--cmake-arg", action="append", default=[],
@@ -419,12 +423,15 @@ def main() -> int:
         log(f"error: no conanfile.py in {project}")
         return 2
 
-    profile = Path(args.profile).expanduser().resolve()
-    build_profile = Path(args.build_profile).expanduser().resolve() if args.build_profile else profile
-    for p in (profile, build_profile):
-        if not p.is_file():
-            log(f"error: profile not found: {p}")
-            return 2
+    try:
+        profile = resolve_profile(args.profile, conan_home)
+        build_profile = (
+            resolve_profile(args.build_profile, conan_home)
+            if args.build_profile else profile
+        )
+    except FileNotFoundError as exc:
+        log(f"error: {exc}")
+        return 2
 
     output = Path(args.output).expanduser().resolve()
     if output.exists():
@@ -517,7 +524,7 @@ def main() -> int:
     commands = parse_commands(logs)
     profile_generator = read_profile_conf(profile, "tools.cmake.cmaketoolchain:generator")
 
-    skippable_context = not args.include_build_context
+    skippable_context = args.skip_build_context
     selected_ids: set[str] = set()
     skipped: list[dict] = []
     for node in nodes.values():
@@ -663,6 +670,12 @@ def main() -> int:
 
         ref_commands = commands.get(f"{node.get('name')}/{node.get('version')}", [])
         cmd_meta = command_meta(ref_commands, node, profile_generator)
+        if node.get("context") == "build" and not cmd_meta["configure"]:
+            log(f"error: build-context package {ref} did not expose a CMake "
+                f"configure command. It may not be a CMake recipe. "
+                f"Use --skip-build-context if it is a system tool, or extend the "
+                f"exporter for its build system.")
+            return 1
 
         manifest["build_order"].append(key)
         manifest["nodes"].append({
@@ -968,8 +981,9 @@ The final install tree is in `artifact/`; dependency install prefixes are in
 
 - All host dependencies must use CMake and expose a normal configure/build/install
   flow (Conan's `CMake` helper). Non-CMake recipes are not replayed.
-- Build-context packages (tool requirements) are skipped by default. Use
-  `--include-build-context` when exporting if they also need source rebuilding.
+- Build-context packages (tool requirements) are rebuilt from source by
+  default. Use `--skip-build-context` when they are system tools that should not
+  be part of the snapshot.
 - The compiler, CMake and Ninja/Make are environment prerequisites, not part of
   the snapshot.
 """

@@ -129,6 +129,30 @@ Hook на событии `post_build` копирует source и generators в s
 После экспорта hook удаляется (или восстанавливается предыдущий файл с таким
 именем).
 
+## Формат лога Conan
+
+Экспортёр понимает оба формата вывода:
+
+- Conan ≤ 2.33: команды часто имеют scope пакета:
+  ```text
+  helper/2.1.4: RUN: cmake ...
+  ```
+- Conan ≥ 2.34: build/package выполняются с очищенным `display_name`, поэтому
+  `RUN:` идёт без префикса, а пакет определяется по секции:
+  ```text
+  >>> Build step for helper/2.1.4
+  Calling build()
+  RUN: cmake ...
+  ```
+
+Секционные маркеры `>>> Build step for <ref>` появились в Conan 2.32.0,
+а потеря префикса у build-команд — в Conan 2.34.0. Парсер поддерживает оба
+варианта, включая `cmake.exe` и полные пути к CMake.
+
+Если в рецепте есть только `cmake.configure()` и `cmake.install()` без
+`cmake.build()` (типичный CMake-modules/header-only helper), экспортёр не
+добавляет шаг `cmake --build` для такого пакета.
+
 ## Ограничения
 
 1. **Только CMake-рецепты.**  

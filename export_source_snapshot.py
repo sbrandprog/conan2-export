@@ -176,9 +176,33 @@ def strip_ansi(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
 
 
+def _path_basename(token: str) -> str:
+    token = token.replace("\\", "/")
+    return token.rsplit("/", 1)[-1].lower()
+
+
+def command_basename(command: str) -> str:
+    """Return the executable basename for commands with Unix or Windows paths."""
+    text = command.strip()
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        token = text[1:end] if end != -1 else text[1:]
+    elif text.startswith("'"):
+        end = text.find("'", 1)
+        token = text[1:end] if end != -1 else text[1:]
+    else:
+        token = text.split(None, 1)[0]
+    return _path_basename(token)
+
+
+def normalize_ref(ref: str) -> str:
+    """Drop revision/package-id decorations from a recipe reference."""
+    return ref.split("#", 1)[0].split(":", 1)[0].strip()
+
+
 def parse_configure(cmd: str):
     parts = shlex.split(cmd)
-    if not parts or Path(parts[0]).name not in {"cmake", "cmake.exe"}:
+    if not parts or _path_basename(parts[0]) not in {"cmake", "cmake.exe"}:
         return None
     parts = parts[1:]
     generator = None
@@ -278,14 +302,56 @@ def parse_install(cmd: str):
 
 
 def parse_commands(log_text: str) -> dict[str, list[str]]:
+    """Parse both Conan logging formats used around 2.32-2.35.
+
+    Old format (Conan <= 2.33 for build commands):
+        helper/1.0.0: RUN: cmake ...
+    New sectioned format (Conan >= 2.32 markers, >= 2.34 unprefixed build RUN):
+        >>> Build step for helper/1.0.0
+        RUN: cmake ...
+    """
     commands: dict[str, list[str]] = defaultdict(list)
-    pattern = re.compile(
-        r"^(?P<ref>[^\s:]+/[^\s:]+): RUN: (?P<cmd>cmake\b.*)$"
+    current_ref = None
+
+    step_pattern = re.compile(
+        r"^>>>\s+(?:Generate|Build)\s+step\s+for\s+(?P<ref>\S+)\s*$"
     )
+    package_step_pattern = re.compile(
+        r"^>>>\s+Package\s+step\s+for\s+(?P<ref>[^\s:]+/[^\s:]+)"
+    )
+    source_step_pattern = re.compile(r"^>>>\s+Source\s+step\b")
+    scoped_pattern = re.compile(
+        r"^(?P<ref>[^\s:]+/[^\s:]+):\s+"
+        r"(?:Calling|Running|Generating|Getting|Packaging)\b"
+    )
+    run_pattern = re.compile(
+        r"^(?:(?P<ref>[^\s:]+/[^\s:]+):\s+)?RUN:\s+(?P<cmd>.+)$"
+    )
+
     for line in strip_ansi(log_text).splitlines():
-        match = pattern.match(line.strip())
+        line = line.strip()
+        match = step_pattern.match(line)
         if match:
-            commands[match.group("ref")].append(match.group("cmd"))
+            current_ref = normalize_ref(match.group("ref"))
+            continue
+        match = package_step_pattern.match(line)
+        if match:
+            current_ref = normalize_ref(match.group("ref"))
+            continue
+        if source_step_pattern.match(line):
+            current_ref = None
+            continue
+        match = scoped_pattern.match(line)
+        if match:
+            current_ref = normalize_ref(match.group("ref"))
+            continue
+        match = run_pattern.match(line)
+        if not match:
+            continue
+        ref = normalize_ref(match.group("ref")) if match.group("ref") else current_ref
+        cmd = match.group("cmd")
+        if ref and command_basename(cmd) in {"cmake", "cmake.exe"}:
+            commands[ref].append(cmd)
     return commands
 
 
@@ -328,6 +394,8 @@ def command_meta(ref_commands: list[str], node: dict, profile_generator: str | N
         "configure_extra": extra,
         "build_target": target,
         "install_extra": install_extra or [],
+        "commands_found": bool(ref_commands),
+        "has_build": build_cmd is not None,
     }
 
 
@@ -671,11 +739,20 @@ def main() -> int:
         ref_commands = commands.get(f"{node.get('name')}/{node.get('version')}", [])
         cmd_meta = command_meta(ref_commands, node, profile_generator)
         if node.get("context") == "build" and not cmd_meta["configure"]:
-            log(f"error: build-context package {ref} did not expose a CMake "
-                f"configure command. It may not be a CMake recipe. "
-                f"Use --skip-build-context if it is a system tool, or extend the "
-                f"exporter for its build system.")
-            return 1
+            # Conan 2.34+ may emit RUN lines without a package scope.  If the
+            # log parser still cannot associate a command, fall back to a
+            # generic CMake configure for CMake-based tool packages.
+            if ((staged_source / "CMakeLists.txt").is_file()
+                    and (staged_generators / "conan_toolchain.cmake").is_file()):
+                log(f"warning: no parsed CMake configure command for build-context "
+                    f"{ref}; synthesizing one from staged source/generators")
+                cmd_meta = command_meta([], node, profile_generator)
+            else:
+                log(f"error: build-context package {ref} did not expose a CMake "
+                    f"configure command, and it does not look like a CMake project. "
+                    f"Use --skip-build-context if it is a system tool, or extend the "
+                    f"exporter for its build system.")
+                return 1
 
         manifest["build_order"].append(key)
         manifest["nodes"].append({
@@ -796,6 +873,11 @@ def main() -> int:
         install_extra = " ".join(sq(x) for x in pkg["install_extra"])
         install_extra = (" " + install_extra) if install_extra else ""
         gen_arg = f"-G {sq(generator)} " if generator else ""
+        run_build = pkg["has_build"] or not pkg["commands_found"]
+        build_line = (
+            f'  cmake --build "$BUILD" --parallel{target_arg}\n'
+            if run_build else ""
+        )
         return f"""
 # {pkg['ref']}
 echo "=== building {pkg['ref']} ==="
@@ -817,8 +899,7 @@ mkdir -p "$BUILD" "$INSTALL"
 {extra_lines}
   )
   cmake -S "$SRC" -B "$BUILD" {gen_arg}"${{CMAKE_ARGS[@]}}"
-  cmake --build "$BUILD" --parallel{target_arg}
-  cmake --install "$BUILD" --prefix "$INSTALL"{install_extra}
+{build_line}  cmake --install "$BUILD" --prefix "$INSTALL"{install_extra}
 )
 """
 
